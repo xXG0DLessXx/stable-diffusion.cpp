@@ -26,6 +26,9 @@ RUN if [ "$(uname -m)" = x86_64 ]; then \
 
 COPY . .
 
+# Local patches for the bundled ggml (see patches/ggml/README.md)
+RUN for p in patches/ggml/*.patch; do [ -e "$p" ] || continue; git apply -p1 --directory=ggml "$p"; done
+
 RUN cmake . -B ./build \
     -DSD_OPENSSL=ON -DOPENSSL_USE_STATIC_LIBS=TRUE -DCMAKE_REQUIRE_FIND_PACKAGE_OpenSSL=TRUE \
     -DSD_VULKAN=ON \
