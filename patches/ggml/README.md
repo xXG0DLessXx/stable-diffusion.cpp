@@ -12,3 +12,7 @@ from the repository root:
   head size >= 512 (3.9x faster on a Vega 8) and 8 rows per workgroup for head size 256 (+12 %). In SDXL this is
   the VAE mid-block attention (one 512-wide head over all latent pixels). The same change is in llama.cpp's
   vega7-local-llm branch of the companion fork.
+- `0002-vulkan-GCN-scalar-FA-layouts-for-head-sizes-128-and-64.patch`: the same idea for head size 128
+  (d_split 16, guarded by head size % 64 == 0; Anima/Cosmos DiT self-attention 408 -> 600 GFLOPS on a Vega 8) and
+  head size 64 (16 rows over 4 row groups; SDXL UNet self-attention 464 -> 522 GFLOPS). llama.cpp's
+  test-backend-ops -o FLASH_ATTN_EXT passes (6421/6421) with the identical change.

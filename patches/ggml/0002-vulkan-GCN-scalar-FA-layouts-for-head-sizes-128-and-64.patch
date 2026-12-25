@@ -1,0 +1,35 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index ec661d2..2777086 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1398,14 +1398,29 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+     // (2 subgroups per SIMD instead of 1) are 12% faster.
+     if (device->architecture == AMD_GCN && n_rows > 8 && hsk == hsv && result.row_split == 4 &&
+         result.block_rows == 16 && result.subgroup_size == 64) {
+-        if (hsk >= 512) {
++        // d_split must divide the head size into whole vec4s per thread
++        const bool d_split_16_ok = (hsk % 64) == 0;
++        if (hsk >= 512 && d_split_16_ok) {
+             result.d_split = 16;
+         } else if (hsk >= 256) {
+             result.block_rows = 8;
++        } else if (hsk >= 128 && d_split_16_ok) {
++            // 128 VGPRs instead of 256, 2 subgroups per SIMD: +47% (diffusion transformer self-attention)
++            result.d_split = 16;
+         }
+         result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+     }
+ 
++    // GCN, head size 64 with many rows (e.g. SDXL UNet self-attention): 16 rows split over 4 row groups instead of
++    // 4 rows without row split: +12%.
++    if (device->architecture == AMD_GCN && n_rows > 8 && hsk == 64 && hsv == 64 && result.row_split == 1 &&
++        result.subgroup_size == 64) {
++        result.row_split = 4;
++        result.block_rows = 16;
++        result.workgroup_size = 256;
++        result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
++    }
++
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+     // This targets an occupancy of 4 subgroups per SIMD.
