@@ -24,3 +24,11 @@ from the repository root:
 - `0004-vulkan-GCN-large-matmul-tile-for-f16-weights-on-iGPUs.patch`: on GCN iGPUs (uma, RADV) the existing
   128x128 mul_mm tile for f16 weights instead of 64x64; BK stays 16, so results are unchanged. f16 x f32 at 4032
   tokens on a Vega 8: 2048 x 2048 +42 %, k = 8192 (MLP down) 2.0x.
+- `0005-vulkan-chunked-f16-accumulation-in-mul_mm-without-coopmat.patch`: without matrix cores, f16-weight mul_mm
+  (f16 x f32 linears, f16 x f16 im2col convs) accumulates in f16 over the whole K dimension. The f16 sums now cover one
+  K block (BK = 32) and are added, clamped to the f16 range, into f32 sums after every block. NMSE against the CPU at
+  SDXL/SD1.5 UNet shapes on a Vega 8: 4.4e-5 (k 2048) .. 2.4e-4 (k 11520) -> 7e-7 at every k; mul_mm time -3 .. +10 %
+  (full f32 accumulation: +14 .. +59 %). Same change as the companion llama.cpp fork.
+- `0006-vulkan-GGML_VK_F32ACC-forces-f32-accumulation-in-mul_mm.patch`: `GGML_VK_F32ACC=1` makes mul_mm/mul_mm_id use
+  the f32-accumulation pipelines even where f16 accumulation is allowed; the reference for precision measurements
+  (0 or unset: default). Same as the companion llama.cpp fork.

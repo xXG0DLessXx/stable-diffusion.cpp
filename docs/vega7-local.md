@@ -9,10 +9,12 @@ Used for a home server image service (Radeon Vega 7, Mesa RADV, Docker). The cha
 | 0002 GCN scalar FA layouts for head sizes 128 and 64 | d_split 16 for 128 (guarded by head size % 64), 16 rows x 4 row groups for 64 | Anima DiT attention 445 -> ~620 GFLOPS on the server; SDXL UNet attention +12 % |
 | 0003 GCN scalar FA split softmax | head size 128 layout without mask: the d_split lanes share max/exp instead of each computing all of it | Anima DiT attention 248 -> 155 ms on a Vega 8 (+60 %) |
 | 0004 GCN large matmul tile for f16 | 128x128 mul_mm tile for f16 weights on iGPUs (uma) | f16 x f32 at 4032 tokens: +42 % (k 2048), 2.0x (k 8192) on a Vega 8 |
+| 0005 chunked f16 accumulation in mul_mm | f16 sums per K block of 32, added into f32 sums (non-coopmat f16acc path) | NMSE vs CPU 4.4e-5 .. 2.4e-4 -> 7e-7 at UNet shapes; mul_mm -3 .. +10 % time on a Vega 8 |
+| 0006 `GGML_VK_F32ACC` | env var forcing f32-accumulation matmul pipelines (reference for quality checks) | opt-in; +14 .. +59 % mul_mm time |
 
 The same ggml changes are in the companion llama.cpp fork (0001/0002 on `vega7-local-llm`, 0003/0004 on
 `vega7-dit-kernels`). With all four patches this ggml passes `test-backend-ops -o FLASH_ATTN_EXT` (6188/6188) and
-`-o MUL_MAT` (2968/2968) on a Vega 8.
+`-o MUL_MAT` (2968/2968) on a Vega 8. With 0005 and 0006 on top (with or without 0004): MUL_MAT 2968/2968, MUL_MAT_ID 1561/1561.
 
 Findings that are configuration, not code (measured on the server, 768x1344): `--type f16` for bf16 SDXL
 checkpoints (bf16 is emulated on GCN: 18.2 -> 12.0 s per step), `--lora-apply-mode merge`, DMD2 LoRA at weight

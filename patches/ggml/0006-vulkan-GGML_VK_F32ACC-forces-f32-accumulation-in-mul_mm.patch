@@ -1,0 +1,35 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
+index 345f9e1..de04c42 100644
+--- a/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -780,6 +780,7 @@ struct vk_device_struct {
+     uint64_t min_imported_host_pointer_alignment;
+     bool external_memory_host {};
+     bool fp16;
++    bool mm_f32acc = false; // GGML_VK_F32ACC
+     bool bf16;
+     bool pipeline_robustness;
+     bool memory_priority;
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 3fb2a73..013b763 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -5248,6 +5248,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+         const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
+         device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
+         device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
++        // f32 accumulation in the matrix-matrix kernels even where f16 accumulation is allowed (reference for
++        // precision measurements; the matrix-vector kernels always accumulate in f32)
++        const char * GGML_VK_F32ACC = getenv("GGML_VK_F32ACC");
++        device->mm_f32acc = GGML_VK_F32ACC != nullptr && strcmp(GGML_VK_F32ACC, "0") != 0;
+ 
+         bool fp16_storage = false;
+         bool fp16_compute = false;
+@@ -7580,6 +7584,7 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
+ }
+ 
+ static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {
++    if (ctx->device->mm_f32acc) return false;
+     if (src0_type == GGML_TYPE_F32 || src0_type == GGML_TYPE_BF16) return false;
+     if (src1_type == GGML_TYPE_Q8_1 || src1_type == GGML_TYPE_F8_E4M3) return false;
+     const bool prec_allows_f16 = ggml_vk_prec_allows_f16acc(acc_prec);

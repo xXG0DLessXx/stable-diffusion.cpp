@@ -1,0 +1,85 @@
+diff --git a/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+index 970ea7a..7629a6f 100644
+--- a/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
++++ b/src/ggml-vulkan/vulkan-shaders/mul_mm.comp
+@@ -399,6 +399,14 @@ void main() {
+         sums[i] = ACC_TYPEV2(0.0f, 0.0f);
+     }
+ #endif
++#if defined(ACC_F16) && !defined(COOPMAT)
++#define CHUNKED_ACC 1
++    // chunked accumulation: f16 sums per K block, added into f32 after each block
++    vec2 sums32[WMITER * TM * WNITER * TN/2];
++    [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
++        sums32[i] = vec2(0.0f);
++    }
++#endif
+ 
+     for (uint block = start_k; block < end_k; block += BK) {
+         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
+@@ -478,10 +486,16 @@ void main() {
+         }
+ #endif
+ 
++#ifdef CHUNKED_ACC
++        [[unroll]] for (uint i = 0; i < WMITER*TM*WNITER*TN/2; i++) {
++            sums32[i] += vec2(clamp(sums[i], ACC_TYPEV2(-ACC_TYPE_MAX), ACC_TYPEV2(ACC_TYPE_MAX)));
++            sums[i] = ACC_TYPEV2(0.0f, 0.0f);
++        }
++#endif
+         barrier();
+     }
+ 
+-#if defined(ACC_TYPE_MAX)
++#if defined(ACC_TYPE_MAX) && !defined(CHUNKED_ACC)
+ #ifdef COOPMAT
+     [[unroll]] for (uint j = 0; j < cms_per_row * cms_per_col; j++) {
+         [[unroll]] for (uint i = 0; i < sums[j].length(); ++i) {
+@@ -496,6 +510,11 @@ void main() {
+ #endif
+ #endif
+ 
++#ifdef CHUNKED_ACC
++#define SUMS_OUT sums32
++#else
++#define SUMS_OUT sums
++#endif
+     const uint dr = ir * BM + warp_r * WM;
+     const uint dc = ic * BN + warp_c * WN;
+ 
+@@ -593,27 +612,27 @@ void main() {
+                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
+ #ifdef MUL_MAT_ID
+                     if (dr_warp + 2 * cr < p.M) {
+-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
++                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = D_TYPE(SUMS_OUT[sums_idx].x);
+                     }
+                     if (dr_warp + 2 * cr + 1 < p.M) {
+-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
++                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(SUMS_OUT[sums_idx].y);
+                     }
+ #else
+                     if (stream_k) {
+                         const uint scratch_offset = group_idx * BM * BN + (dc_warp + cc - ic * BN) * BM + dr_warp + 2 * cr - ir * BM;
+                         if (stream_k_store_scratch) {
+-                            data_s[scratch_offset] = D_TYPE(sums[sums_idx].x);
+-                            data_s[scratch_offset + 1] = D_TYPE(sums[sums_idx].y);
++                            data_s[scratch_offset] = D_TYPE(SUMS_OUT[sums_idx].x);
++                            data_s[scratch_offset + 1] = D_TYPE(SUMS_OUT[sums_idx].y);
+                         } else {
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(SUMS_OUT[sums_idx].x);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(SUMS_OUT[sums_idx].y);
+                         }
+                     } else {
+                         if (dr_warp + 2 * cr < p.M && dc_warp + cc < p.N) {
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(sums[sums_idx].x);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr] = D_TYPE(SUMS_OUT[sums_idx].x);
+                         }
+                         if (dr_warp + 2 * cr + 1 < p.M && dc_warp + cc < p.N) {
+-                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(sums[sums_idx].y);
++                            data_d[offsets + (dc_warp + cc) * p.stride_d + dr_warp + 2 * cr + 1] = D_TYPE(SUMS_OUT[sums_idx].y);
+                         }
+                     }
+ #endif // MUL_MAT_ID
