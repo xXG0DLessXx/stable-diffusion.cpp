@@ -8,7 +8,7 @@ Used for a home server image service (Radeon Vega 7, Mesa RADV, Docker). The cha
 | 0001 GCN scalar FA layouts for large heads | head size 512: d_split 16 (the default spilled ~1100 VGPRs and computed wrong results on RADV); 256: 8 rows | SDXL VAE decode 22.0 -> 20.3 s at 768x1344 |
 | 0002 GCN scalar FA layouts for head sizes 128 and 64 | d_split 16 for 128 (guarded by head size % 64), 16 rows x 4 row groups for 64 | Anima DiT attention 445 -> ~620 GFLOPS on the server; SDXL UNet attention +12 % |
 | 0003 GCN scalar FA split softmax | head size 128 layout without mask: the d_split lanes share max/exp instead of each computing all of it | Anima DiT attention 248 -> 155 ms on a Vega 8 (+60 %) |
-| 0004 GCN large matmul tile for f16 | 128x128 mul_mm tile for f16 weights on iGPUs (uma) | f16 x f32 at 4032 tokens: +42 % (k 2048), 2.0x (k 8192) on a Vega 8 |
+| 0004 GCN large matmul tile for f16 | 128x128 mul_mm tile on iGPUs (uma) for f16 x f32 linears with m, n >= 1024 and k >= 2048; never for f16 x f16 (im2col convs, conv probe) | Anima linears at 4032 tokens on a Vega 8: -21 % (k 2048), -39 % (k 8192); SDXL linears and convs unchanged |
 | 0005 chunked f16 accumulation in mul_mm | f16 sums per K block of 32, added into f32 sums (non-coopmat f16acc path) | NMSE vs CPU 4.4e-5 .. 2.4e-4 -> 7e-7 at UNet shapes; mul_mm -3 .. +10 % time on a Vega 8 |
 | 0006 `GGML_VK_F32ACC` | env var forcing f32-accumulation matmul pipelines (reference for quality checks) | opt-in; +14 .. +59 % mul_mm time |
 

@@ -22,8 +22,12 @@ from the repository root:
   KV and with f16/f32 K/V. Anima/Cosmos DiT self-attention (4032 tokens, 16 x 128) 248 -> 155 ms on a Vega 8 (+60 %).
   Same change as the companion llama.cpp fork (there without the exp2 path, which this ggml does not have).
 - `0004-vulkan-GCN-large-matmul-tile-for-f16-weights-on-iGPUs.patch`: on GCN iGPUs (uma, RADV) the existing
-  128x128 mul_mm tile for f16 weights instead of 64x64; BK stays 16, so results are unchanged. f16 x f32 at 4032
-  tokens on a Vega 8: 2048 x 2048 +42 %, k = 8192 (MLP down) 2.0x.
+  128x128 mul_mm tile for f16 weights x f32 activations (linear layers) at m, n >= 1024 and k >= 2048; everything else
+  keeps the 64x64 tile. f16 x f16 (sd.cpp's im2col convolutions) never uses it: there it is 2.3x slower, and it made
+  sd.cpp's startup conv probe switch all convolutions to the slower direct path. Smaller k or n lose up to 5 % (k <=
+  1536) or more (small n). BK stays 16, so results are bit-identical to the 64x64 tile (also with 0005). Vega 8,
+  interleaved A/B, Anima DiT linears at 4032 tokens: 2048 x 2048 38.8 -> 30.8 ms, MLP up (8192 x 2048) 152 -> 119 ms,
+  MLP down (k 8192) 186 -> 114 ms; SDXL linears, convolutions and the probe shapes unchanged.
 - `0005-vulkan-chunked-f16-accumulation-in-mul_mm-without-coopmat.patch`: without matrix cores, f16-weight mul_mm
   (f16 x f32 linears, f16 x f16 im2col convs) accumulates in f16 over the whole K dimension. The f16 sums now cover one
   K block (BK = 32) and are added, clamped to the f16 range, into f32 sums after every block. NMSE against the CPU at
