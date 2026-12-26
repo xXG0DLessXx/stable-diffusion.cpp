@@ -1,0 +1,14 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 3fb2a73..868fda7 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -2226,6 +2226,9 @@ static bool ggml_vk_amd_large_tile_supported(const vk_device& device, ggml_type
+         }
+         // Select types by net prefill gain on RADV/Vega 20.
+         switch (type) {
++            case GGML_TYPE_F16:
++                // Vega iGPUs: the 128x128 tile is 33-52 % faster than 64x64 for f16 weights at n >= 512 (Vega 8)
++                return device->uma;
+             case GGML_TYPE_COUNT: // Shader setup has no source type.
+             case GGML_TYPE_IQ1_S:
+             case GGML_TYPE_IQ1_M:

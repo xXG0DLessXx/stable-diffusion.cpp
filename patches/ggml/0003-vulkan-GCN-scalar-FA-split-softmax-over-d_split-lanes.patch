@@ -1,0 +1,214 @@
+diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
+index 66aec94..345f9e1 100644
+--- a/src/ggml-vulkan/ggml-vulkan-types.h
++++ b/src/ggml-vulkan/ggml-vulkan-types.h
+@@ -1569,13 +1569,14 @@ struct vk_fa_tuning_params {
+     bool flip;
+     bool flip_direct;
+     bool kv_rows;
++    bool split_softmax;
+     uint32_t limit_occupancy_shmem;
+ 
+     void print() const {
+         std::cerr << "path=" << path << " workgroup_size=" << workgroup_size << " subgroup_size=" << subgroup_size <<
+                      " block_rows=" << block_rows << " block_cols=" << block_cols << " d_split=" << d_split <<
+                      " row_split=" << row_split << " shmem_staging=" << shmem_staging << " disable_subgroups=" << disable_subgroups <<
+-                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
++                     " q_in_regs=" << q_in_regs << " flip=" << flip << " flip_direct=" << flip_direct << " kv_rows=" << kv_rows << " split_softmax=" << split_softmax << " limit_occupancy_shmem=" << limit_occupancy_shmem << std::endl;
+     }
+ };
+ 
+diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
+index 2777086..3fb2a73 100644
+--- a/src/ggml-vulkan/ggml-vulkan.cpp
++++ b/src/ggml-vulkan/ggml-vulkan.cpp
+@@ -1407,6 +1407,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         } else if (hsk >= 128 && d_split_16_ok) {
+             // 128 VGPRs instead of 256, 2 subgroups per SIMD: +47% (diffusion transformer self-attention)
+             result.d_split = 16;
++            // Without a mask the 16 d_split lanes share the softmax instead of each computing all of it
++            result.split_softmax = true;
+         }
+         result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
+     }
+@@ -1603,6 +1605,27 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
+ static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
+ static constexpr uint32_t FA_FLAG_OUTPUT_SCALE = 2048;
+ static constexpr uint32_t FA_FLAG_PAD_KV = 4096;
++// scalar: the D_split lanes of a column group share the softmax work (flash_attn.comp SPLIT_SOFTMAX)
++static constexpr uint32_t FA_FLAG_SPLIT_SOFTMAX = 8192;
++
++// Split softmax needs subgroups and whole scores per lane: each of the d_split lanes owns (rows x cols per thread) / d_split
++// scores of a single row.
++static bool ggml_vk_fa_split_softmax_ok(const vk_fa_tuning_params& params, bool use_mask, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type) {
++    if (!params.split_softmax || params.path != FA_SCALAR || params.disable_subgroups || use_mask || use_logit_softcap || use_sparse || use_kv_rows ||
++        (k_type != GGML_TYPE_F16 && k_type != GGML_TYPE_F32) || (v_type != GGML_TYPE_F16 && v_type != GGML_TYPE_F32)) {
++        return false;
++    }
++    const uint32_t rows = params.block_rows / params.row_split;
++    const uint32_t cols_per_iter = params.workgroup_size / params.d_split / params.row_split;
++    if (rows == 0 || cols_per_iter == 0 || params.block_cols % cols_per_iter != 0) {
++        return false;
++    }
++    const auto pow2 = [](uint32_t x) { return x != 0 && (x & (x - 1)) == 0; };
++    const uint32_t cols = params.block_cols / cols_per_iter;
++    const uint32_t n = rows * cols;
++    return pow2(params.d_split) && pow2(n) && params.d_split >= rows && params.d_split <= params.subgroup_size &&
++           n % params.d_split == 0 && cols % (n / params.d_split) == 0;
++}
+ 
+ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
+                                                   bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
+@@ -1618,7 +1641,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
+                      (params.q_in_regs  ? 32 : 0) |
+                      (params.flip       ? 64 : 0) |
+                      (params.flip_direct ? 128 : 0) |
+-                     (use_kv_rows       ? 512 : 0);
++                     (use_kv_rows       ? 512 : 0) |
++                     (ggml_vk_fa_split_softmax_ok(params, use_mask, use_logit_softcap, use_sparse, use_kv_rows, k_type, v_type) ? FA_FLAG_SPLIT_SOFTMAX : 0);
+ 
+     const uint32_t subgroup_size = params.disable_subgroups ? 0 : params.subgroup_size;
+ 
+diff --git a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+index 3422a96..9a762db 100644
+--- a/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
++++ b/src/ggml-vulkan/vulkan-shaders/flash_attn.comp
+@@ -35,6 +35,14 @@ const uint32_t cols_per_thread = Bc / cols_per_iter;
+ const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
+ const uint32_t mask_iters = (Bc * Br + WorkGroupSize - 1) / WorkGroupSize;
+ 
++// Split softmax: the D_split lanes of a column group reduce-scatter the partial scores, so each lane owns
++// sm_own full scores of one row and computes max/exp once for them, then the lanes gather P for P*V.
++const uint32_t sm_n = rows_per_thread * cols_per_thread;
++const uint32_t sm_own = (sm_n + D_split - 1) / D_split;
++// The host sets SPLIT_SOFTMAX only with subgroups, D_split >= rows_per_thread, D_split | sm_n and sm_own | cols_per_thread
++const bool SPLIT_SM = SPLIT_SOFTMAX;
++const uint32_t sm_lanes_per_row = cols_per_thread / sm_own;
++
+ 
+ layout (binding = 0) readonly buffer Q {float data_q[];};
+ layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
+@@ -169,6 +177,11 @@ void main() {
+         slope[r] = ACC_TYPE(1.0);
+     }
+ 
++    // Split softmax: Mf[0] and Lf[0] are the running max and sum of the row this lane owns scores of, own_P its P values of the current block
++    FLOAT_TYPE own_P[sm_own];
++    const uint32_t sm_c0 = (d_tid * sm_own) % cols_per_thread;
++    const uint32_t sm_base = SubGroupSize > 0 ? (gl_SubgroupInvocationID & ~(D_split - 1)) : 0;
++
+     // ALiBi
+     if (p.max_bias > 0.0f) {
+         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+@@ -476,6 +489,55 @@ void main() {
+         }
+ #endif // MMQ
+ 
++        if (SPLIT_SM) {
++            // Same pairs in the same order as the butterfly below, so the sums are the same
++            ACC_TYPE sv[sm_n];
++            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++                [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
++                    sv[r * cols_per_thread + c] = Sf[r][c];
++                }
++            }
++            [[unroll]] for (uint s = D_split / 2; s > 0; s >>= 1) {
++                const bool hi = (d_tid & s) != 0;
++                const uint32_t cnt = sm_n * s / D_split;
++                [[unroll]] for (uint32_t k = 0; k < cnt; ++k) {
++                    const ACC_TYPE send = hi ? sv[k] : sv[k + cnt];
++                    const ACC_TYPE keep = hi ? sv[k + cnt] : sv[k];
++                    sv[k] = keep + subgroupShuffleXor(send, s);
++                }
++            }
++
++            float own_max = NEG_FLT_MAX_OVER_2;
++            [[unroll]] for (uint32_t o = 0; o < sm_own; ++o) {
++                if (!KV_bounds_check || j * Bc + (sm_c0 + o) * cols_per_iter + col_tid < KV) {
++                    own_max = max(own_max, float(sv[o]));
++                }
++            }
++            [[unroll]] for (uint s = 1; s < sm_lanes_per_row; s <<= 1) {
++                own_max = max(own_max, subgroupShuffleXor(own_max, s));
++            }
++            own_max += FATTN_KQ_MAX_OFFSET;
++            const float own_Mold = Mf[0];
++            Mf[0] = max(own_max, own_Mold);
++            const float own_eM = exp(own_Mold - Mf[0]);
++            Lf[0] = own_eM * Lf[0];
++
++            [[unroll]] for (uint32_t o = 0; o < sm_own; ++o) {
++                const bool own_active = !KV_bounds_check || j * Bc + (sm_c0 + o) * cols_per_iter + col_tid < KV;
++                own_P[o] = own_active ? FLOAT_TYPE(exp(float(sv[o]) - Mf[0])) : FLOAT_TYPE(0);
++                Lf[0] += own_P[o];
++            }
++
++            float eMf[rows_per_thread];
++            [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++                eMf[r] = subgroupShuffle(own_eM, sm_base + r * sm_lanes_per_row);
++            }
++            [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
++                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++                    Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
++                }
++            }
++        } else {
+         [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+             // Compute sum across the D_split
+             [[unroll]] for (uint s = D_split / 2; s > 0; s >>= 1) {
+@@ -528,6 +590,7 @@ void main() {
+                 Of[r][d] = FLOAT_TYPE(eMf[r]) * Of[r][d];
+             }
+         }
++        }
+ 
+         if (SHMEM_STAGING != 0) {
+             barrier();
+@@ -563,8 +626,13 @@ void main() {
+ 
+             FLOAT_TYPE Pf[rows_per_thread];
+             [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+-                Pf[r] = kv_active ? FLOAT_TYPE(exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
+-                Lf[r] += Pf[r];
++                if (SPLIT_SM) {
++                    const uint32_t f = r * cols_per_thread + c;
++                    Pf[r] = subgroupShuffle(own_P[f % sm_own], sm_base + f / sm_own);
++                } else {
++                    Pf[r] = kv_active ? FLOAT_TYPE(exp(float(Sf[r][c]) - Mf[r])) : FLOAT_TYPE(0);
++                    Lf[r] += Pf[r];
++                }
+             }
+ 
+             [[unroll]] for (uint32_t d = 0; d < HSV_per_thread / 4; ++d) {
+@@ -587,6 +655,18 @@ void main() {
+         }
+     }
+ 
++    if (SPLIT_SM) {
++        [[unroll]] for (uint s = 1; s < sm_lanes_per_row; s <<= 1) {
++            Lf[0] += subgroupShuffleXor(Lf[0], s);
++        }
++        const float own_M = Mf[0];
++        const float own_L = Lf[0];
++        [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
++            Mf[r] = subgroupShuffle(own_M, sm_base + r * sm_lanes_per_row);
++            Lf[r] = subgroupShuffle(own_L, sm_base + r * sm_lanes_per_row);
++        }
++    }
++
+     // prevent race on tmpsh
+     barrier();
+ 
+diff --git a/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl b/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+index 10146dd..3f76585 100644
+--- a/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
++++ b/src/ggml-vulkan/vulkan-shaders/flash_attn_base.glsl
+@@ -37,6 +37,8 @@ const bool FLIP_DIRECT     = (Flags & 128) != 0;
+ const bool USE_BIAS        = BiasBins != 0;
+ const bool USE_KV_ROWS     = (Flags & 512) != 0;
+ const bool KV_INTERLEAVE   = (Flags & 1024) != 0;
++// scalar: split the softmax over the D_split lanes (flash_attn.comp)
++const bool SPLIT_SOFTMAX   = (Flags & 8192) != 0;
+ const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
+ 
+ // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths

@@ -16,3 +16,11 @@ from the repository root:
   (d_split 16, guarded by head size % 64 == 0; Anima/Cosmos DiT self-attention 408 -> 600 GFLOPS on a Vega 8) and
   head size 64 (16 rows over 4 row groups; SDXL UNet self-attention 464 -> 522 GFLOPS). llama.cpp's
   test-backend-ops -o FLASH_ATTN_EXT passes (6421/6421) with the identical change.
+- `0003-vulkan-GCN-scalar-FA-split-softmax-over-d_split-lanes.patch`: in the head size 128 GCN layout (16 rows,
+  d_split 16) the 16 lanes that share a set of KV columns each computed the whole softmax; they now reduce-scatter the
+  partial scores so max/exp run once per score, then gather P for P*V. Only without mask, softcap, sparse or row-list
+  KV and with f16/f32 K/V. Anima/Cosmos DiT self-attention (4032 tokens, 16 x 128) 248 -> 155 ms on a Vega 8 (+60 %).
+  Same change as the companion llama.cpp fork (there without the exp2 path, which this ggml does not have).
+- `0004-vulkan-GCN-large-matmul-tile-for-f16-weights-on-iGPUs.patch`: on GCN iGPUs (uma, RADV) the existing
+  128x128 mul_mm tile for f16 weights instead of 64x64; BK stays 16, so results are unchanged. f16 x f32 at 4032
+  tokens on a Vega 8: 2048 x 2048 +42 %, k = 8192 (MLP down) 2.0x.
