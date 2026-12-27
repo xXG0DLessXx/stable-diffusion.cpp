@@ -22,12 +22,17 @@ from the repository root:
   KV and with f16/f32 K/V. Anima/Cosmos DiT self-attention (4032 tokens, 16 x 128) 248 -> 155 ms on a Vega 8 (+60 %).
   Same change as the companion llama.cpp fork (there without the exp2 path, which this ggml does not have).
 - `0004-vulkan-GCN-large-matmul-tile-for-f16-weights-on-iGPUs.patch`: on GCN iGPUs (uma, RADV) the existing
-  128x128 mul_mm tile for f16 weights x f32 activations (linear layers) at m, n >= 1024 and k >= 2048; everything else
-  keeps the 64x64 tile. f16 x f16 (sd.cpp's im2col convolutions) never uses it: there it is 2.3x slower, and it made
-  sd.cpp's startup conv probe switch all convolutions to the slower direct path. Smaller k or n lose up to 5 % (k <=
-  1536) or more (small n). BK stays 16, so results are bit-identical to the 64x64 tile (also with 0005). Vega 8,
-  interleaved A/B, Anima DiT linears at 4032 tokens: 2048 x 2048 38.8 -> 30.8 ms, MLP up (8192 x 2048) 152 -> 119 ms,
-  MLP down (k 8192) 186 -> 114 ms; SDXL linears, convolutions and the probe shapes unchanged.
+  128x128 mul_mm tile for f16 weights x f32 activations (linear layers) where it is faster than 64x64:
+  `ggml_vk_gcn_f16_large_tile()` takes it if k % 128 == 0 (otherwise its unaligned shader is 10-50 % slower, 2x at
+  k 2880) and there is enough work per 128x128 output tile: tiles * k >= 672 Ki, or >= 128 tiles at k >= 4096, >= 80
+  at k >= 5120 (less work: up to 2x slower). Fitted on a Vega 8 from 1423 shapes (m 320..16384, n 77..16128, k
+  128..14336), interleaved A/B per shape, run twice: the sum over all shapes is within 1.2 % of the best tile per shape
+  (64x64 everywhere: +41 %, the earlier m, n >= 1024, k >= 2048 gate: +17-18 %), and where it picks 128x128 it is at most
+  ~5 % slower than 64x64. f16 x f16 (sd.cpp's im2col convolutions) never uses it: there it is 2.3x slower, and it made
+  sd.cpp's startup conv probe switch all convolutions to the slower direct path. BK stays 16, so results are
+  bit-identical to the 64x64 tile (also with 0005). Anima DiT linears at 4032 tokens: 2048 x 2048 38.5 -> 29.1 ms
+  (other run 28.0 -> 27.8), MLP up (8192 x 2048) 152 -> 122 ms, MLP down (k 8192) 189 -> 115 ms; SDXL GEGLU
+  (10240 x 1280 at 1024 tokens) 26.4 -> 24.4 ms; convolutions and the probe shapes unchanged.
 - `0005-vulkan-chunked-f16-accumulation-in-mul_mm-without-coopmat.patch`: without matrix cores, f16-weight mul_mm
   (f16 x f32 linears, f16 x f16 im2col convs) accumulates in f16 over the whole K dimension. The f16 sums now cover one
   K block (BK = 32) and are added, clamped to the f16 range, into f32 sums after every block. NMSE against the CPU at
