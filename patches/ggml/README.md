@@ -41,3 +41,8 @@ from the repository root:
 - `0006-vulkan-GGML_VK_F32ACC-forces-f32-accumulation-in-mul_mm.patch`: `GGML_VK_F32ACC=1` makes mul_mm/mul_mm_id use
   the f32-accumulation pipelines even where f16 accumulation is allowed; the reference for precision measurements
   (0 or unset: default). Same as the companion llama.cpp fork.
+- `0007-vulkan-bounded-spin-in-ggml_vk_wait_for_fence-then-block.patch`: the final fence wait busy-polls; the
+  almost-ready fence only covers the first 80 % of a graph's nodes, so when the last nodes are the expensive ones
+  (diffusion VAE decoders: full-resolution up blocks) one CPU core spun at 100 % for 10-60 s per image (CPU profile:
+  ~90 % in `ggml_vk_wait_for_fence`). It now spins at most ~1 ms and then blocks in `waitForFences`. Radeon Vega 7:
+  speed and images unchanged (bit-identical, same times), the core stays idle (0-2 % instead of 100 %).
