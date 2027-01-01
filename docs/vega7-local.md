@@ -5,7 +5,7 @@ Used for a home server image service (Radeon Vega 7, Mesa RADV, Docker). The cha
 
 | Patch | What | Effect (measured) |
 |---|---|---|
-| 0001 GCN scalar flash attention | layouts per head size (512: d_split 16, the default spilled ~1100 VGPRs and computed wrong results on RADV; 256: 8 rows; 128: d_split 16; 64: 16 rows x 4 row groups) and split softmax for head size 128 | SDXL VAE decode 22.0 -> 20.3 s at 768x1344; SDXL UNet attention +12 %; Anima DiT attention 248 -> 155 ms on a Vega 8 |
+| 0001 GCN scalar flash attention | layouts per head size (512: d_split 16, the default spilled ~1100 VGPRs and computed wrong results on RADV; 256: 8 rows; 128: d_split 16; 64: 16 rows x 4 row groups) and split softmax for head size 128, also for few KV columns (cross-attention) | SDXL VAE decode 22.0 -> 20.3 s at 768x1344; SDXL UNet attention +12 %; Anima DiT attention 248 -> 155 ms on a Vega 8; Anima cross-attention (head size 128, < 1024 KV) 34.1 -> 23.0 ms |
 | 0002 GCN large f16 matmul tile | 128x128 mul_mm tile on iGPUs (uma) for f16 x f32 linears where it is faster (rule fitted on 1423 shapes, never for f16 x f16 convs); warp split 64 x 128, WMITER 4 x TM 2 (bit-identical) | Anima linears at 4032 tokens up to -50 % vs 64x64, warp split another -5..-7 % (edits -5..-12 %); Anima sampling 164.4 -> 158.4 s, pixel-identical; convs unchanged |
 | 0003 mul_mm accumulation | chunked f16 accumulation (f16 per K block of 32, then f32), `GGML_VK_F32ACC` reference switch | NMSE vs CPU 4.4e-5 .. 2.4e-4 -> 7e-7 at UNet shapes; mul_mm -3 .. +10 % time |
 | 0004 bounded spin in the fence wait | spin at most ~1 ms, then block in `waitForFences` | a CPU core no longer spins through long VAE decodes; speed and output unchanged |

@@ -1,4 +1,4 @@
-From 02896c32fc7b1abd8f6a999e801e0170eeca24eb Mon Sep 17 00:00:00 2001
+From fa30b24a856db04adb4cf1246f2c268237e366d5 Mon Sep 17 00:00:00 2001
 From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 16:14:44 +0100
 Subject: [PATCH 4/4] vulkan: bounded spin in ggml_vk_wait_for_fence, then
@@ -19,7 +19,7 @@ Vega 7: speed and images unchanged, the core stays idle.
  1 file changed, 8 insertions(+), 1 deletion(-)
 
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index c9f4454..c5ea9cd 100644
+index ba31bdb..7128f10 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -404,8 +404,11 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {

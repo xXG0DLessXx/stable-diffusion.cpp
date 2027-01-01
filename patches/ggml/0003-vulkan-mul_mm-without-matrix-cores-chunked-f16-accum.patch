@@ -1,4 +1,4 @@
-From 6ed12f26fcfeec368300316974211f98bde2c035 Mon Sep 17 00:00:00 2001
+From a7c9abfe40921fa0eb9953b51ba0eec8524460b1 Mon Sep 17 00:00:00 2001
 From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 16:14:44 +0100
 Subject: [PATCH 3/4] vulkan: mul_mm without matrix cores: chunked f16
@@ -35,10 +35,10 @@ index 81630e9..1239768 100644
      bool pipeline_robustness;
      bool memory_priority;
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 5276814..c9f4454 100644
+index dbd3cc3..ba31bdb 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -5283,6 +5283,10 @@ vk_device ggml_vk_get_device(size_t idx) {
+@@ -5287,6 +5287,10 @@ vk_device ggml_vk_get_device(size_t idx) {
          const char* GGML_VK_DISABLE_GRAPH_OPTIMIZE = getenv("GGML_VK_DISABLE_GRAPH_OPTIMIZE");
          device->disable_graph_optimize = GGML_VK_DISABLE_GRAPH_OPTIMIZE != nullptr;
          device->disable_narrow_mul_mat = getenv("GGML_VK_DISABLE_NARROW_MUL_MAT") != nullptr;
@@ -49,7 +49,7 @@ index 5276814..c9f4454 100644
  
          bool fp16_storage = false;
          bool fp16_compute = false;
-@@ -7615,6 +7619,7 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
+@@ -7619,6 +7623,7 @@ static bool ggml_vk_prec_allows_f16acc(ggml_prec prec) {
  }
  
  static bool ggml_vk_get_mul_mat_mat_f16acc(ggml_backend_vk_context * ctx, ggml_type src0_type, ggml_type src1_type, ggml_prec acc_prec) {

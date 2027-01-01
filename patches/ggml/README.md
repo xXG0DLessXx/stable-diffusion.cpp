@@ -14,7 +14,9 @@ set plus that change).
   RADV; llama.cpp gemma-4 KLD 0.04 -> 0.000000), 256: 8 rows, 128: d_split 16, 64: 16 rows over 4 row groups; and
   in the head size 128 layout the d_split lanes split the softmax work (reduce-scatter of the scores, max/exp once
   per score). SDXL VAE mid-block attention 3.9x, SDXL UNet self-attention +12 %, Anima DiT self-attention
-  248 -> 155 ms on a Vega 8. Same changes as the companion llama.cpp fork.
+  248 -> 155 ms on a Vega 8. Since 2027-01-01 head size 128 with fewer than 1024 KV columns (cross-attention to
+  the text encoder) also uses that layout: Anima cross-attention 34.1 -> 23.0 ms (edits 71.3 -> 46.8 ms), image
+  PSNR 45.2 dB to before (reduction order). The layouts are the same as in the companion llama.cpp fork.
 - `0002-vulkan-GCN-iGPUs-large-f16-matmul-tile-chosen-by-wor.patch`: on GCN iGPUs (uma, RADV) the 128x128 mul_mm
   tile for f16 weights x f32 activations where it is faster than 64x64 (`ggml_vk_gcn_f16_large_tile()`: k % 128 == 0
   and enough work per output tile, fitted on 1423 shapes, sum within 1.2 % of the best tile per shape; never for

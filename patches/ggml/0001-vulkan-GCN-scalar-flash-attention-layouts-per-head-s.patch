@@ -1,4 +1,4 @@
-From fbb85ced02be939c97e89e12505c9e596fff6b89 Mon Sep 17 00:00:00 2001
+From f94b57e6210c830567ca988d995a5c4fbecf6fad Mon Sep 17 00:00:00 2001
 From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 16:14:44 +0100
 Subject: [PATCH 1/4] vulkan: GCN scalar flash attention: layouts per head
@@ -21,15 +21,21 @@ non-flash path; with the new layout 0.000000).
   gather P for P*V. Only without mask, softcap, sparse or row-list KV and
   with f16/f32 K/V. Anima DiT self-attention (4032 tokens, 16 x 128)
   248 -> 155 ms on a Vega 8 (+60 %).
+- Head size 128 with fewer than 1024 KV columns (cross-attention to a
+  text encoder) also gets the 16-row d_split 16 layout; the generic code
+  had halved its block rows, so the GCN layout never applied. Anima
+  cross-attention (512 text tokens): 34.1 -> 23.0 ms at 4032 image tokens,
+  71.3 -> 46.8 ms at 8064 (edits); self-attention unchanged. Not
+  bit-identical (reduction order), Anima image PSNR 45.2 dB to before.
 
 test-backend-ops -o FLASH_ATTN_EXT passes. Same changes as the companion
 llama.cpp fork.
 ---
  src/ggml-vulkan/ggml-vulkan-types.h           |  3 +-
- src/ggml-vulkan/ggml-vulkan.cpp               | 56 ++++++++++++-
+ src/ggml-vulkan/ggml-vulkan.cpp               | 60 ++++++++++++-
  .../vulkan-shaders/flash_attn.comp            | 84 ++++++++++++++++++-
  .../vulkan-shaders/flash_attn_base.glsl       |  2 +
- 4 files changed, 141 insertions(+), 4 deletions(-)
+ 4 files changed, 145 insertions(+), 4 deletions(-)
 
 diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
 index 66aec94..345f9e1 100644
@@ -52,10 +58,10 @@ index 66aec94..345f9e1 100644
  };
  
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 6d3b721..3fb2a73 100644
+index 6d3b721..77e8b26 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1391,6 +1391,38 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+@@ -1391,6 +1391,42 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
          result.block_rows = std::min(result.block_rows, 8u);
      }
  
@@ -64,8 +70,11 @@ index 6d3b721..3fb2a73 100644
 +    // (llama.cpp gemma-4: KLD 0.04 vs the non-FA path). More threads per row (d_split 16) keep it in
 +    // registers: 3.9x on a Vega 8 (gfx90c), matches the non-FA path. At head size 256, 8 rows per workgroup
 +    // (2 subgroups per SIMD instead of 1) are 12% faster.
++    // Head size 128 with few KV columns (cross-attention to a text encoder) had its block rows halved above; the
++    // 16-row d_split 16 layout is also faster there (Anima cross-attention, 512 KV: 34.1 -> 23.0 ms on a Vega 8).
++    const bool gcn_hs128_small_kv = hsk == 128 && n_kv < 1024 && result.block_rows == 8;
 +    if (device->architecture == AMD_GCN && n_rows > 8 && hsk == hsv && result.row_split == 4 &&
-+        result.block_rows == 16 && result.subgroup_size == 64) {
++        (result.block_rows == 16 || gcn_hs128_small_kv) && result.subgroup_size == 64) {
 +        // d_split must divide the head size into whole vec4s per thread
 +        const bool d_split_16_ok = (hsk % 64) == 0;
 +        if (hsk >= 512 && d_split_16_ok) {
@@ -74,6 +83,7 @@ index 6d3b721..3fb2a73 100644
 +            result.block_rows = 8;
 +        } else if (hsk >= 128 && d_split_16_ok) {
 +            // 128 VGPRs instead of 256, 2 subgroups per SIMD: +47% (diffusion transformer self-attention)
++            result.block_rows = 16;
 +            result.d_split = 16;
 +            // Without a mask the 16 d_split lanes share the softmax instead of each computing all of it
 +            result.split_softmax = true;
@@ -94,7 +104,7 @@ index 6d3b721..3fb2a73 100644
      // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
      // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
      // This targets an occupancy of 4 subgroups per SIMD.
-@@ -1573,6 +1605,27 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
+@@ -1573,6 +1609,27 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
  static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
  static constexpr uint32_t FA_FLAG_OUTPUT_SCALE = 2048;
  static constexpr uint32_t FA_FLAG_PAD_KV = 4096;
@@ -122,7 +132,7 @@ index 6d3b721..3fb2a73 100644
  
  vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                    bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
-@@ -1588,7 +1641,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
+@@ -1588,7 +1645,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                       (params.q_in_regs  ? 32 : 0) |
                       (params.flip       ? 64 : 0) |
                       (params.flip_direct ? 128 : 0) |

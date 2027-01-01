@@ -1,4 +1,4 @@
-From 360cd46a25211982d1160819399155cc47300d44 Mon Sep 17 00:00:00 2001
+From 902eb555549668d5e76aae33a0bfd532b9622861 Mon Sep 17 00:00:00 2001
 From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
 Date: Fri, 1 Jan 2027 16:14:44 +0100
 Subject: [PATCH 2/4] vulkan: GCN iGPUs: large f16 matmul tile, chosen by work
@@ -54,10 +54,10 @@ index 345f9e1..81630e9 100644
  
  using matmul_tile_selector_t = std::function<uint32_t(
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 3fb2a73..5276814 100644
+index 77e8b26..dbd3cc3 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -2296,6 +2296,20 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
+@@ -2300,6 +2300,20 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
  
  static constexpr uint32_t matmul_fp16_vector_width = 8;
  
@@ -78,7 +78,7 @@ index 3fb2a73..5276814 100644
  void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      VK_LOG_DEBUG("ggml_vk_load_shaders(" << device->name << ")");
  
-@@ -2901,6 +2915,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -2905,6 +2919,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                  vk_matmul_pipeline_pair pair{};
                  pair.align = tc.align;
                  pair.narrow_n_max = tc.narrow_n_max;
@@ -86,7 +86,7 @@ index 3fb2a73..5276814 100644
                  if (!key.stream_k) {
                      pair.unaligned = std::make_shared<vk_pipeline_struct>();
                  }
-@@ -3408,11 +3423,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3412,11 +3427,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      } else
  #endif  // defined(VK_KHR_cooperative_matrix)
      {
@@ -117,7 +117,7 @@ index 3fb2a73..5276814 100644
              if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc,
                  [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
                  false, rsgs > 0, rsgs);
-@@ -3678,7 +3712,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3682,7 +3716,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              return 0;
          };
      } else {
@@ -126,7 +126,7 @@ index 3fb2a73..5276814 100644
                                            const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
              if (configs.size() <= 1) return 0;
              for (uint32_t i = 0; i < configs.size(); ++i) {
-@@ -3686,6 +3720,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3690,6 +3724,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              }
              uint32_t last = (uint32_t)configs.size() - 1;
              while (last > 0 && configs[last].narrow_n_max != 0) --last;
@@ -134,7 +134,7 @@ index 3fb2a73..5276814 100644
              if (last == 0 || m <= 32 || n <= 32) return 0;
              if (last == 1) return 1;
              if (m <= 64 || n <= 64) return 1;
-@@ -7616,9 +7651,9 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
+@@ -7620,9 +7655,9 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
  
  static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
          const std::vector<vk_matmul_pipeline_pair>& configs,
@@ -146,7 +146,7 @@ index 3fb2a73..5276814 100644
      if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
      if (aligned && configs[idx].aligned) {
          return configs[idx].aligned;
-@@ -7628,9 +7663,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
+@@ -7632,9 +7667,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
  
  static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
          const std::vector<vk_matmul_pipeline_pair>& configs,
@@ -158,7 +158,7 @@ index 3fb2a73..5276814 100644
      if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
      return configs[idx].align;
  }
-@@ -8185,7 +8220,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+@@ -8189,7 +8224,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
          ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
           (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
      const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
@@ -167,7 +167,7 @@ index 3fb2a73..5276814 100644
      const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
      const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
      const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
-@@ -8201,7 +8236,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+@@ -8205,7 +8240,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
      }
  
      const auto select_pipeline = [&](const std::vector<vk_matmul_pipeline_pair> & map) {
