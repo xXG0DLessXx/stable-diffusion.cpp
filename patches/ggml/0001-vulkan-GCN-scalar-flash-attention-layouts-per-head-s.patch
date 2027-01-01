@@ -1,3 +1,36 @@
+From fbb85ced02be939c97e89e12505c9e596fff6b89 Mon Sep 17 00:00:00 2001
+From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:14:44 +0100
+Subject: [PATCH 1/4] vulkan: GCN scalar flash attention: layouts per head
+ size, split softmax
+
+On AMD GCN (wave64, e.g. Vega iGPUs) the scalar flash-attention kernel's
+default layout for many query rows keeps 4 x HSV/8 output values per
+thread. At head size 512 that spills ~1100 VGPRs, runs at ~6 % of peak and
+gives wrong results on RADV (llama.cpp with gemma-4: KLD 0.04 against the
+non-flash path; with the new layout 0.000000).
+
+- head size >= 512: d_split 16 (3.9x faster on a Vega 8); 256: 8 rows per
+  workgroup (+12 %). In SDXL this is the VAE mid-block attention.
+- head size 128: d_split 16 (guarded by head size % 64 == 0; Anima/Cosmos
+  DiT self-attention 408 -> 600 GFLOPS); 64: 16 rows over 4 row groups
+  (SDXL UNet self-attention 464 -> 522 GFLOPS).
+- In the head size 128 layout (16 rows, d_split 16) the 16 lanes sharing a
+  set of KV columns each computed the whole softmax; they now
+  reduce-scatter the partial scores so max/exp run once per score, then
+  gather P for P*V. Only without mask, softcap, sparse or row-list KV and
+  with f16/f32 K/V. Anima DiT self-attention (4032 tokens, 16 x 128)
+  248 -> 155 ms on a Vega 8 (+60 %).
+
+test-backend-ops -o FLASH_ATTN_EXT passes. Same changes as the companion
+llama.cpp fork.
+---
+ src/ggml-vulkan/ggml-vulkan-types.h           |  3 +-
+ src/ggml-vulkan/ggml-vulkan.cpp               | 56 ++++++++++++-
+ .../vulkan-shaders/flash_attn.comp            | 84 ++++++++++++++++++-
+ .../vulkan-shaders/flash_attn_base.glsl       |  2 +
+ 4 files changed, 141 insertions(+), 4 deletions(-)
+
 diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
 index 66aec94..345f9e1 100644
 --- a/src/ggml-vulkan/ggml-vulkan-types.h
@@ -19,19 +52,49 @@ index 66aec94..345f9e1 100644
  };
  
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 2777086..3fb2a73 100644
+index 6d3b721..3fb2a73 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -1407,6 +1407,8 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
-         } else if (hsk >= 128 && d_split_16_ok) {
-             // 128 VGPRs instead of 256, 2 subgroups per SIMD: +47% (diffusion transformer self-attention)
-             result.d_split = 16;
+@@ -1391,6 +1391,38 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device,
+         result.block_rows = std::min(result.block_rows, 8u);
+     }
+ 
++    // GCN (wave64) prompt processing with large heads: 16 rows x d_split 8 keeps 4 x HSV/8 output values per
++    // thread; at head size 512 that spills ~1100 VGPRs, runs at ~6% of peak and gives wrong results on RADV
++    // (llama.cpp gemma-4: KLD 0.04 vs the non-FA path). More threads per row (d_split 16) keep it in
++    // registers: 3.9x on a Vega 8 (gfx90c), matches the non-FA path. At head size 256, 8 rows per workgroup
++    // (2 subgroups per SIMD instead of 1) are 12% faster.
++    if (device->architecture == AMD_GCN && n_rows > 8 && hsk == hsv && result.row_split == 4 &&
++        result.block_rows == 16 && result.subgroup_size == 64) {
++        // d_split must divide the head size into whole vec4s per thread
++        const bool d_split_16_ok = (hsk % 64) == 0;
++        if (hsk >= 512 && d_split_16_ok) {
++            result.d_split = 16;
++        } else if (hsk >= 256) {
++            result.block_rows = 8;
++        } else if (hsk >= 128 && d_split_16_ok) {
++            // 128 VGPRs instead of 256, 2 subgroups per SIMD: +47% (diffusion transformer self-attention)
++            result.d_split = 16;
 +            // Without a mask the 16 d_split lanes share the softmax instead of each computing all of it
 +            result.split_softmax = true;
-         }
-         result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
-     }
-@@ -1603,6 +1605,27 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
++        }
++        result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
++    }
++
++    // GCN, head size 64 with many rows (e.g. SDXL UNet self-attention): 16 rows split over 4 row groups instead of
++    // 4 rows without row split: +12%.
++    if (device->architecture == AMD_GCN && n_rows > 8 && hsk == 64 && hsv == 64 && result.row_split == 1 &&
++        result.subgroup_size == 64) {
++        result.row_split = 4;
++        result.block_rows = 16;
++        result.workgroup_size = 256;
++        result.workgroup_size = std::min(result.workgroup_size, result.block_cols * result.d_split * result.row_split);
++    }
++
+     // On AMD RDNA, for small head sizes and big batch size the shader uses few registers, so too many subgroups get scheduled
+     // at once and end up thrashing the cache. Fix this by setting a large (unused) shmem buffer that reduces occupancy.
+     // This targets an occupancy of 4 subgroups per SIMD.
+@@ -1573,6 +1605,27 @@ static constexpr uint32_t FA_FLAG_BIAS_STAGE = 256;
  static constexpr uint32_t FA_FLAG_KV_INTERLEAVE = 1024;
  static constexpr uint32_t FA_FLAG_OUTPUT_SCALE = 2048;
  static constexpr uint32_t FA_FLAG_PAD_KV = 4096;
@@ -59,7 +122,7 @@ index 2777086..3fb2a73 100644
  
  vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_tuning_params& params, uint32_t hsk, uint32_t hsv, bool aligned, bool f32acc,
                                                    bool use_mask, bool use_mask_opt, bool use_logit_softcap, bool use_sparse, bool use_kv_rows, ggml_type k_type, ggml_type v_type,
-@@ -1618,7 +1641,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
+@@ -1588,7 +1641,8 @@ vk_fa_pipeline_state get_fa_pipeline_state(const vk_device& device, const vk_fa_
                       (params.q_in_regs  ? 32 : 0) |
                       (params.flip       ? 64 : 0) |
                       (params.flip_direct ? 128 : 0) |
@@ -212,3 +275,6 @@ index 10146dd..3f76585 100644
  const bool GATHER_KV       = USE_SPARSE || USE_KV_ROWS;
  
  // Round up head sizes to a multiple of 16, for coopmat1/coopmat2 paths
+-- 
+2.43.0
+

@@ -1,3 +1,37 @@
+From 360cd46a25211982d1160819399155cc47300d44 Mon Sep 17 00:00:00 2001
+From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 16:14:44 +0100
+Subject: [PATCH 2/4] vulkan: GCN iGPUs: large f16 matmul tile, chosen by work
+ per tile
+
+On GCN iGPUs (uma, RADV) use the existing 128x128 mul_mm tile for f16
+weights x f32 activations (linear layers) where it is faster than 64x64:
+ggml_vk_gcn_f16_large_tile() takes it if k % 128 == 0 (otherwise its
+unaligned shader is 10-50 % slower, 2x at k 2880) and there is enough work
+per 128x128 output tile: tiles * k >= 672 Ki, or >= 128 tiles at k >= 4096,
+>= 80 at k >= 5120. Fitted on a Vega 8 from 1423 shapes (m 320..16384,
+n 77..16128, k 128..14336), interleaved A/B per shape, run twice: the sum
+over all shapes is within 1.2 % of the best tile per shape (64x64
+everywhere: +41 %), and where it picks 128x128 it is at most ~5 % slower
+than 64x64. f16 x f16 (im2col convolutions) never uses it (2.3x slower
+there, and it flipped sd.cpp's startup conv probe to the slower direct
+path).
+
+This tile uses the warp split WM x WN = 64 x 128 with WMITER 4 x TM 2
+instead of 128 x 64 and 2 x 4: every thread keeps 128 outputs and the same
+summation order, so results stay bit-identical (BK 16, also with the
+chunked accumulation). Vega 8, test-backend-ops perf, interleaved, medians:
+Anima 2048 x 4032 x 2048 30.0 -> 27.9 ms, 8192 x 4032 x 2048 119.9 -> 114.2,
+2048 x 4032 x 8192 112.5 -> 106.1; edits (8064 tokens) 2048 x 2048 63.0 ->
+55.8; SDXL 10240 x 1008 x 1280 24.3 -> 22.6, 5120 x 4096 x 640 25.6 -> 24.3;
+shapes that keep a smaller tile unchanged. Anima 768x1344, 8 steps:
+sampling 164.4 -> 158.4 s, image pixel-identical.
+test-backend-ops -o MUL_MAT 2968/2968, CONV_2D 2013/2013, IM2COL 115/115.
+---
+ src/ggml-vulkan/ggml-vulkan-types.h |  3 ++
+ src/ggml-vulkan/ggml-vulkan.cpp     | 49 ++++++++++++++++++++++++-----
+ 2 files changed, 45 insertions(+), 7 deletions(-)
+
 diff --git a/src/ggml-vulkan/ggml-vulkan-types.h b/src/ggml-vulkan/ggml-vulkan-types.h
 index 345f9e1..81630e9 100644
 --- a/src/ggml-vulkan/ggml-vulkan-types.h
@@ -20,7 +54,7 @@ index 345f9e1..81630e9 100644
  
  using matmul_tile_selector_t = std::function<uint32_t(
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 3fb2a73..4b31d4d 100644
+index 3fb2a73..5276814 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -2296,6 +2296,20 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn,
@@ -52,7 +86,7 @@ index 3fb2a73..4b31d4d 100644
                  if (!key.stream_k) {
                      pair.unaligned = std::make_shared<vk_pipeline_struct>();
                  }
-@@ -3408,11 +3423,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3408,11 +3423,30 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
      } else
  #endif  // defined(VK_KHR_cooperative_matrix)
      {
@@ -70,11 +104,20 @@ index 3fb2a73..4b31d4d 100644
 +                tc.size() == 2 && tc_base.size() == 3) {
 +                tc.push_back(tc_base[2]);
 +                tc.back().gcn_f16_gate = true;
++                // The 128x128 tile with the warp split WM x WN = 64 x 128 and WMITER 4 x TM 2 instead of
++                // 128 x 64 and 2 x 4: each thread keeps the same 128 outputs and summation order (bit-identical
++                // results), 3-12 % less time on GCN for the linears this gate selects (see patch README).
++                auto & wt = tc.back().warptile;
++                if (wt.size() == 11 && wt[4] == 2 * wt[5] && wt[7] % 4 == 0) {
++                    std::swap(wt[4], wt[5]);
++                    wt[6] *= 2;
++                    wt[7] /= 2;
++                }
 +            }
              if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc,
                  [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec(wt, a); },
                  false, rsgs > 0, rsgs);
-@@ -3678,7 +3703,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3678,7 +3712,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              return 0;
          };
      } else {
@@ -83,7 +126,7 @@ index 3fb2a73..4b31d4d 100644
                                            const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
              if (configs.size() <= 1) return 0;
              for (uint32_t i = 0; i < configs.size(); ++i) {
-@@ -3686,6 +3711,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
+@@ -3686,6 +3720,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
              }
              uint32_t last = (uint32_t)configs.size() - 1;
              while (last > 0 && configs[last].narrow_n_max != 0) --last;
@@ -91,7 +134,7 @@ index 3fb2a73..4b31d4d 100644
              if (last == 0 || m <= 32 || n <= 32) return 0;
              if (last == 1) return 1;
              if (m <= 64 || n <= 64) return 1;
-@@ -7616,9 +7642,9 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
+@@ -7616,9 +7651,9 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
  
  static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
          const std::vector<vk_matmul_pipeline_pair>& configs,
@@ -103,7 +146,7 @@ index 3fb2a73..4b31d4d 100644
      if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
      if (aligned && configs[idx].aligned) {
          return configs[idx].aligned;
-@@ -7628,9 +7654,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
+@@ -7628,9 +7663,9 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * c
  
  static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
          const std::vector<vk_matmul_pipeline_pair>& configs,
@@ -115,7 +158,7 @@ index 3fb2a73..4b31d4d 100644
      if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
      return configs[idx].align;
  }
-@@ -8185,7 +8211,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+@@ -8185,7 +8220,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
          ((ne02*ne03 == 1 || stride_batch_x % matmul_fp16_vector_width == 0) &&
           (ne12*ne13 == 1 || stride_batch_y % matmul_fp16_vector_width == 0));
      const bool can_align = !quantize_y && ne01 > 8 && ne11 > 8 && batch_aligned;
@@ -124,7 +167,7 @@ index 3fb2a73..4b31d4d 100644
      const bool aligned = quantize_y_fp8 ? ggml_vk_fp8_a_aligned(ctx->device, src0, fp8_a_index_size) : can_align && ne10 == kpad;
      const bool aligned_k_tail = can_align && f16_cm1 && ne10 % matmul_fp16_vector_width == 0;
      const bool needs_64b_indexing = ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange;
-@@ -8201,7 +8227,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
+@@ -8201,7 +8236,7 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
      }
  
      const auto select_pipeline = [&](const std::vector<vk_matmul_pipeline_pair> & map) {
@@ -133,3 +176,6 @@ index 3fb2a73..4b31d4d 100644
      };
      vk_pipeline pipeline = select_pipeline(*mmp_map);
  
+-- 
+2.43.0
+

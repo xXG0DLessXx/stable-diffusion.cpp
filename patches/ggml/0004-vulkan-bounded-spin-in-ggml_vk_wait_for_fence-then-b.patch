@@ -1,22 +1,25 @@
-From 4ff43e14a926d322e7f269b2564181d40cbc58cc Mon Sep 17 00:00:00 2001
+From 02896c32fc7b1abd8f6a999e801e0170eeca24eb Mon Sep 17 00:00:00 2001
 From: NovaUnboundAi <271349487+NovaUnboundAi@users.noreply.github.com>
-Date: Sat, 26 Dec 2026 22:53:52 +0100
-Subject: [PATCH] vulkan: bounded spin in ggml_vk_wait_for_fence, then block
+Date: Fri, 1 Jan 2027 16:14:44 +0100
+Subject: [PATCH 4/4] vulkan: bounded spin in ggml_vk_wait_for_fence, then
+ block
 
 The final fence wait spins (getFenceStatus + pause) until the graph
 finishes. The almost-ready fence only covers the first 80 % of the graph's
 nodes, so when the last 20 % of nodes are the expensive ones (diffusion
-VAE decoders: full-resolution up blocks), one CPU core spins for seconds.
+VAE decoders: full-resolution up blocks), one CPU core spins for seconds
+(10-60 s per image, ~90 % of the CPU profile in ggml_vk_wait_for_fence).
 On APUs the CPU and GPU share one power budget.
 
 Spin for at most ~1 ms, then block in waitForFences. Short graphs keep the
-low-latency spin; results are unchanged (synchronisation only).
+low-latency spin; results are unchanged (synchronisation only). Radeon
+Vega 7: speed and images unchanged, the core stays idle.
 ---
  src/ggml-vulkan/ggml-vulkan.cpp | 9 ++++++++-
  1 file changed, 8 insertions(+), 1 deletion(-)
 
 diff --git a/src/ggml-vulkan/ggml-vulkan.cpp b/src/ggml-vulkan/ggml-vulkan.cpp
-index 917e3ff..b4d917b 100644
+index c9f4454..c5ea9cd 100644
 --- a/src/ggml-vulkan/ggml-vulkan.cpp
 +++ b/src/ggml-vulkan/ggml-vulkan.cpp
 @@ -404,8 +404,11 @@ void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
